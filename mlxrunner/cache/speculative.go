@@ -25,12 +25,21 @@ type SpeculativeBatch struct {
 	resolved  bool
 }
 
-// NewSpeculativeBatch wraps validated multirow recurrent layers. A one-row or
-// attention-only batch needs no wrapper and returns nil.
+// NewSpeculativeBatch wraps the recurrent layers of a verification batch:
+// batched layers, or one request's own recurrent caches as one-row batches, so
+// a single request defers its states the same way. An attention-only batch
+// needs no wrapper and returns nil.
 func NewSpeculativeBatch(layers []Layer) *SpeculativeBatch {
 	s := &SpeculativeBatch{Layers: slices.Clone(layers), scope: mlx.NewScope()}
 	for i, layer := range layers {
-		if recurrent, ok := layer.(*recurrentBatch); ok {
+		var recurrent *recurrentBatch
+		switch l := layer.(type) {
+		case *recurrentBatch:
+			recurrent = l
+		case *RecurrentCache:
+			recurrent = &recurrentBatch{batchedLayer: batchedLayer{rows: []Cache{l}}}
+		}
+		if recurrent != nil {
 			wrapped := &speculativeRecurrent{recurrentBatch: recurrent, batch: s}
 			s.Layers[i] = wrapped
 			s.recurrent = append(s.recurrent, wrapped)
@@ -63,6 +72,60 @@ type speculativeRecurrent struct {
 	end        *mlx.Array
 	starts     []int
 	boundaries []int
+
+	// convPrior and convInputs are a deferred convolution's inputs (see
+	// DeferConv).
+	convPrior, convInputs *mlx.Array
+}
+
+// ConvDeferrer is implemented by speculative-batch layers that can select
+// convolution states after acceptance. DeferConv records the prior states
+// [rows, tail, width] and the forward's inputs [rows, tokens, width] in place
+// of a Put. It reports false if the layer cannot defer; the caller then Puts
+// as usual.
+type ConvDeferrer interface {
+	DeferConv(b *batch.Batch, prior, x *mlx.Array) bool
+}
+
+func (c *speculativeRecurrent) DeferConv(b *batch.Batch, prior, x *mlx.Array) bool {
+	c.check(b)
+	if c.deferred() || c.batch.resolved || !mlx.MetalIsAvailable() ||
+		prior == nil || x == nil || prior.NumDims() != 3 || x.NumDims() != 3 ||
+		prior.Dim(0) != len(c.rows) || x.Dim(0) != len(c.rows) || prior.Dim(2) != x.Dim(2) ||
+		prior.DType() != x.DType() || prior.Dim(1) == 0 {
+		return false
+	}
+	n := b.InputIDs.Dim(1)
+	if x.Dim(1) != n {
+		return false
+	}
+	for _, row := range c.rows {
+		if owner, ok := row.(*RecurrentCache); !ok || owner.convState == nil {
+			return false
+		}
+	}
+	c.recordStarts(b)
+	c.boundaries = make([]int, n)
+	for i := range c.boundaries {
+		c.boundaries[i] = i + 1
+	}
+	c.convPrior, c.convInputs = c.batch.keep(prior), c.batch.keep(x)
+	return true
+}
+
+// recordStarts records each row's offset before the forward b writes.
+func (c *speculativeRecurrent) recordStarts(b *batch.Batch) {
+	c.starts = make([]int, len(c.rows))
+	for i, owner := range c.rows {
+		c.starts[i] = owner.Offset()
+		if c.starts[i] != int(b.SeqOffsets[i]) {
+			panic("speculative recurrence: input offset does not match owner")
+		}
+	}
+}
+
+func (c *speculativeRecurrent) deferred() bool {
+	return (c.inputs != nil || c.convPrior != nil) && !c.batch.resolved
 }
 
 func (c *speculativeRecurrent) PutReplay(b *batch.Batch, conv []*mlx.Array, end *mlx.Array, inputs nn.GatedDeltaReplay) {
@@ -75,13 +138,7 @@ func (c *speculativeRecurrent) PutReplay(b *batch.Batch, conv []*mlx.Array, end 
 	if len(conv) != len(c.boundaries) || end.Dim(0) != len(c.rows) {
 		panic("speculative recurrence: boundary states do not match rows")
 	}
-	c.starts = make([]int, len(c.rows))
-	for i, owner := range c.rows {
-		c.starts[i] = owner.Offset()
-		if c.starts[i] != int(b.SeqOffsets[i]) {
-			panic("speculative recurrence: input offset does not match owner")
-		}
-	}
+	c.recordStarts(b)
 	inputs.Packed, inputs.BA = c.batch.keep(inputs.Packed), c.batch.keep(inputs.BA)
 	inputs.DtBias, inputs.AExp = c.batch.keep(inputs.DtBias), c.batch.keep(inputs.AExp)
 	inputs.Prior = c.batch.keep(inputs.Prior)
@@ -93,7 +150,7 @@ func (c *speculativeRecurrent) PutReplay(b *batch.Batch, conv []*mlx.Array, end 
 }
 
 func (c *speculativeRecurrent) State() []*mlx.Array {
-	if c.inputs != nil && !c.batch.resolved {
+	if c.deferred() {
 		panic("speculative recurrence: resolve before requesting state")
 	}
 	return c.recurrentBatch.State()
@@ -109,27 +166,31 @@ func (s *SpeculativeBatch) Resolve(offsets []int) {
 		panic("speculative recurrence: batch already resolved")
 	}
 	for _, c := range s.recurrent {
-		if c.inputs == nil { // An ordinary Put, including other recurrent models.
+		if !c.deferred() { // An ordinary Put, including other recurrent models.
 			continue
 		}
 		if len(offsets) != len(c.rows) {
 			panic("speculative recurrence: selected offsets do not match rows")
 		}
+		inputs := c.convInputs
+		if c.inputs != nil {
+			inputs = c.inputs.Packed
+		}
 		for i, offset := range offsets {
 			n := offset - c.starts[i]
-			if n < 0 || n > c.inputs.Packed.Dim(1) || (n != 0 && !slices.Contains(c.boundaries, n)) {
+			if n < 0 || n > inputs.Dim(1) || (n != 0 && !slices.Contains(c.boundaries, n)) {
 				panic("speculative recurrence: selected offset is not a boundary")
 			}
 		}
 	}
 	mlx.Scoped(func() {
-		type selected struct {
-			owner       *RecurrentCache
-			conv, delta *mlx.Array
-			offset      int
-		}
-		var states []selected
+		var states []selectedState
+		var convs []*speculativeRecurrent
 		for _, c := range s.recurrent {
+			if c.convPrior != nil {
+				convs = append(convs, c)
+				continue
+			}
 			if c.inputs == nil {
 				continue
 			}
@@ -158,15 +219,61 @@ func (s *SpeculativeBatch) Resolve(offsets []int) {
 					state = c.end
 				}
 				delta := state.TakeAxis(index, 0)
-				states = append(states, selected{owner, conv, delta, offsets[i]})
+				states = append(states, selectedState{owner, conv, delta, offsets[i]})
 			}
 		}
+		states = append(states, selectConvs(convs, offsets)...)
 		for _, state := range states {
-			c := state.owner
-			c.convState = c.setState(c.convState, state.conv)
-			c.deltaState = c.setState(c.deltaState, state.delta)
-			c.offset, c.needsCompact = state.offset, false
+			state.install()
 		}
 	})
 	s.resolved = true
+}
+
+// selectedState is an owner's state after its accepted inputs.
+type selectedState struct {
+	owner       *RecurrentCache
+	conv, delta *mlx.Array // a nil delta keeps the owner's
+	offset      int
+}
+
+func (s selectedState) install() {
+	c := s.owner
+	c.convState = c.setState(c.convState, s.conv)
+	if s.delta != nil {
+		c.deltaState = c.setState(c.deltaState, s.delta)
+	}
+	c.offset, c.needsCompact = s.offset, false
+}
+
+// selectConvs selects each deferred convolution's row states after the
+// accepted inputs, for every layer in a few launches. The states are views
+// into their layer's selection of rows*tail*width values.
+func selectConvs(convs []*speculativeRecurrent, offsets []int) []selectedState {
+	if len(convs) == 0 {
+		return nil
+	}
+	prefixes := make([]int32, len(offsets))
+	for i, offset := range offsets {
+		prefixes[i] = int32(offset - convs[0].starts[i])
+	}
+	prior, x := make([]*mlx.Array, len(convs)), make([]*mlx.Array, len(convs))
+	for i, c := range convs {
+		if !slices.Equal(c.starts, convs[0].starts) {
+			panic("speculative recurrence: deferred layers disagree on row offsets")
+		}
+		prior[i], x[i] = c.convPrior, c.convInputs
+	}
+	selected := selectConvStates(prior, x, prefixes)
+	if selected == nil { // The kernel disabled itself with a warning.
+		selected = sliceConvStates(prior, x, prefixes)
+	}
+	var states []selectedState
+	for l, c := range convs {
+		for i, row := range c.rows {
+			conv := selected[l].Slice(mlx.Slice(i, i+1), mlx.Slice(), mlx.Slice())
+			states = append(states, selectedState{row.(*RecurrentCache), conv, nil, offsets[i]})
+		}
+	}
+	return states
 }

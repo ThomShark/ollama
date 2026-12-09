@@ -304,7 +304,7 @@ func TestAcceptMTPDraftsGreedyAcceptAll(t *testing.T) {
 
 		spec := testSpeculationSession(r, caches)
 		current := sampler.Result{Token: mlx.FromValues([]int32{1}, 1)}
-		results, accepted, observed, err := spec.accept(&position, current, candidates, nil)
+		results, accepted, observed, err := spec.accept(&position, current, candidates, nil, nil)
 		if err != nil {
 			t.Fatalf("accept: %v", err)
 		}
@@ -339,7 +339,7 @@ func TestAcceptMTPDraftsGreedyMismatch(t *testing.T) {
 
 		spec := testSpeculationSession(r, caches)
 		current := sampler.Result{Token: mlx.FromValues([]int32{1}, 1)}
-		results, accepted, observed, err := spec.accept(&position, current, candidates, nil)
+		results, accepted, observed, err := spec.accept(&position, current, candidates, nil, nil)
 		if err != nil {
 			t.Fatalf("accept: %v", err)
 		}
@@ -376,7 +376,7 @@ func TestAcceptMTPDraftsGreedyEOS(t *testing.T) {
 
 		spec := testSpeculationSession(r, caches)
 		current := sampler.Result{Token: mlx.FromValues([]int32{1}, 1)}
-		results, accepted, observed, err := spec.accept(&position, current, candidates, nil)
+		results, accepted, observed, err := spec.accept(&position, current, candidates, nil, nil)
 		if err != nil {
 			t.Fatalf("accept: %v", err)
 		}

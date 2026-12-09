@@ -173,6 +173,16 @@ func TestCutCandidates(t *testing.T) {
 			if got := lengths(rounds); !slices.Equal(got, []int{4, 4}) {
 				t.Fatalf("a round without the cut kept %v drafts, want [4 4]", got)
 			}
+			// Confident shared rounds stop at batchDraftCap drafts.
+			s := &speculationSession{spec: &speculation{confidenceCut: true}, fixedDepth: true}
+			rounds = []draftRound{
+				{s: s, candidates: newCandidates(tokens, decoys(tokens), []float32{0.99, 0.99, 0.99, 0.99})},
+				{s: s, candidates: newCandidates(tokens, decoys(tokens), []float32{0.99, 0.99, 0.99, 0.99})},
+			}
+			cutRounds(rounds)
+			if got := lengths(rounds); !slices.Equal(got, []int{batchDraftCap, batchDraftCap}) {
+				t.Fatalf("confident shared rounds kept %v drafts, want %d each", got, batchDraftCap)
+			}
 		})
 	})
 }

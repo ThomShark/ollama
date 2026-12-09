@@ -3,6 +3,8 @@ package mlxrunner
 import (
 	"errors"
 	"fmt"
+	"log/slog"
+	"slices"
 	"time"
 
 	"github.com/ollama/ollama/mlx"
@@ -238,7 +240,136 @@ type speculativeDecoder struct {
 	inner    *pipelinedDecoder // pipelines plain tokens while parked; nil while drafting
 	grammar  *grammar
 	scope    *mlx.Scope // holds current across rounds
+	// prefetched holds the next round's proposal, started once this round's
+	// drafts were accepted.
+	prefetched roundPrefetch
 }
+
+// heldProposals keeps proposals drafted ahead of their round alive until a
+// round takes them. Discarding them rewinds the seeded draws drafting took, so
+// sampled output does not depend on whether they were used.
+type heldProposals struct {
+	candidates []*draftCandidates
+	scope      *mlx.Scope
+	draws      []randomDraws
+}
+
+// randomDraws are the draws slot's seeded stream made while drafting.
+type randomDraws struct {
+	slot     int
+	from, to sampler.RandomMark
+}
+
+// holdProposals drafts with propose and holds its proposals, recording the
+// draws of the sampler slots it drafts for. It returns nil, with the draws
+// undone, when propose drafts nothing.
+func holdProposals(s *sampler.Sampler, slots []int, propose func() []*draftCandidates) *heldProposals {
+	h := &heldProposals{}
+	for _, slot := range slots {
+		mark := s.RandomMark(slot)
+		h.draws = append(h.draws, randomDraws{slot, mark, mark})
+	}
+	h.candidates = propose()
+	for i := range h.draws {
+		h.draws[i].to = s.RandomMark(h.draws[i].slot)
+	}
+	if len(h.candidates) == 0 || slices.Contains(h.candidates, nil) {
+		h.rewind()
+		return nil
+	}
+	h.scope = mlx.NewScope()
+	for _, c := range h.candidates {
+		mlx.AsyncEval(c.Arrays()...)
+		h.scope.Attach(c.Arrays()...)
+	}
+	return h
+}
+
+// rewind undoes the draws, logging any stream that has drawn again since and
+// so cannot be rewound.
+func (h *heldProposals) rewind() {
+	for _, d := range h.draws {
+		if d.from != d.to && !sampler.RewindRandom(d.from, d.to) {
+			slog.Warn("Dropped speculative draft kept its random draws", "slot", d.slot)
+		}
+	}
+}
+
+// take returns the proposals if use is set; otherwise it frees them and
+// rewinds their draws. Discard before the request draws again. A nil holder
+// holds nothing.
+func (h *heldProposals) take(use bool) []*draftCandidates {
+	if h == nil {
+		return nil
+	}
+	if !use {
+		h.scope.Close()
+		h.rewind()
+		return nil
+	}
+	for _, c := range h.candidates {
+		h.scope.Detach(c.Arrays()...)
+	}
+	h.scope.Close()
+	return h.candidates
+}
+
+func (h *heldProposals) discard() { h.take(false) }
+
+// roundPrefetch is a request's next proposal, drafted from token for budget
+// drafts.
+type roundPrefetch struct {
+	*heldProposals
+	token  *mlx.Array
+	budget int
+}
+
+// draftBudget caps a round's drafts one below the remaining output budget: a
+// round emits the accepted drafts plus one more token (the bonus or
+// residual), which then lands within the budget rather than past it. At
+// remaining 1 the cap is 0 and the last token decodes plainly.
+func (s *speculationSession) draftBudget(remaining int) int {
+	return min(s.limit, remaining-1)
+}
+
+// cuts reports whether the request drafts with the fixed-depth block
+// drafter's confidence cut: verification rows cost more than the drafts they
+// reject.
+func (s *speculationSession) cuts() bool {
+	return s.fixedDepth && s.spec.confidenceCut
+}
+
+// prefetch drafts the next round's proposal from results, given remaining
+// tokens before this round. Only a fixed-depth DFlash drafter qualifies: its
+// budget and context are known once the round is accepted. Drafts ignore the
+// grammar.
+func (st *speculativeDecoder) prefetch(results []sampler.Result, remaining int) {
+	s := st.s
+	if _, ok := s.drafter.(*dflashDraftSession); !ok || !s.cuts() {
+		return
+	}
+	budget := s.draftBudget(remaining - len(results))
+	if budget <= 0 {
+		return
+	}
+	token := results[len(results)-1].Token
+	held := holdProposals(s.spec.r.Sampler, []int{s.spec.slotID}, func() []*draftCandidates {
+		return []*draftCandidates{s.drafter.propose(token, budget)}
+	})
+	if held != nil {
+		st.prefetched = roundPrefetch{held, token, budget}
+	}
+}
+
+// takePrefetch clears and returns the prefetch.
+func (st *speculativeDecoder) takePrefetch() roundPrefetch {
+	p := st.prefetched
+	st.prefetched = roundPrefetch{}
+	return p
+}
+
+// dropPrefetch discards the request's prefetched proposal.
+func (st *speculativeDecoder) dropPrefetch() { st.takePrefetch().discard() }
 
 // A logprobs session keeps its draft cache current using the pipelined decoder.
 // Only sessions that can draft observe acceptance or train the depth controller.
@@ -262,15 +393,16 @@ func (st *speculativeDecoder) next(remaining int) ([]sampler.Result, error) {
 	} else {
 		s.beginRound()
 		var candidates *draftCandidates
+		budget := s.draftBudget(remaining)
+		prefetched := st.takePrefetch()
+		held := prefetched.take(s.limit > 0 && prefetched.token == st.current.Token && prefetched.budget == budget)
 		if s.limit > 0 {
-			// A round emits the accepted drafts plus one more token (the bonus
-			// or residual), so cap the draft one below the remaining budget to
-			// land that extra token within it rather than overshooting. At
-			// remaining 1 the cap is 0 and the last token decodes plainly.
-			candidates = s.drafter.propose(st.current.Token, min(s.limit, remaining-1))
-			if s.fixedDepth && s.spec.confidenceCut {
-				// The fixed-depth block drafter's confidence cut: verification
-				// rows cost more than the drafts they reject.
+			if held != nil {
+				candidates = held[0]
+			} else {
+				candidates = s.drafter.propose(st.current.Token, budget)
+			}
+			if s.cuts() {
 				candidates = cutCandidates(candidates)
 			}
 			if candidates != nil {
@@ -282,7 +414,13 @@ func (st *speculativeDecoder) next(remaining int) ([]sampler.Result, error) {
 		if candidates == nil {
 			results, err = st.park(remaining)
 		} else {
-			results, accepted, observed, err = st.s.accept(&st.position, st.current, candidates, st.grammar)
+			// Draft the next round while this one settles.
+			prefetchNext := func(outcomes []draftOutcome) {
+				if out := outcomes[0]; out.live() {
+					st.prefetch(out.results, remaining)
+				}
+			}
+			results, accepted, observed, err = s.accept(&st.position, st.current, candidates, st.grammar, prefetchNext)
 		}
 		if err != nil {
 			return nil, err
@@ -362,6 +500,7 @@ func (st *speculativeDecoder) drain() ([]sampler.Result, int, error) {
 }
 
 func (st *speculativeDecoder) close() {
+	st.dropPrefetch()
 	if st.inner != nil {
 		// Ended while parked: the inner decoder's close settles the drafter
 		// with its in-flight sample.
@@ -453,8 +592,9 @@ func commitSpeculation(caches []cache.Cache, accepted, draftCount, before int) {
 // acceptance model learns from, capped at the EOS (a terminator, not a target
 // rejection). NumPredict is the decode loop's to enforce, so a token past the
 // budget is left for decode to drop, not cut here.
-func (s *speculationSession) accept(position *int, current sampler.Result, candidates *draftCandidates, g *grammar) (results []sampler.Result, accepted, observed int, err error) {
-	out := s.spec.r.acceptDrafts([]draftRound{{s, position, current, candidates, g}})[0]
+// next, if non-nil, is acceptDrafts' accepted callback.
+func (s *speculationSession) accept(position *int, current sampler.Result, candidates *draftCandidates, g *grammar, next func([]draftOutcome)) (results []sampler.Result, accepted, observed int, err error) {
+	out := s.spec.r.acceptDrafts([]draftRound{{s, position, current, candidates, g}}, next)[0]
 	return out.results, out.accepted, out.observed, out.err
 }
 
@@ -473,9 +613,20 @@ type draftOutcome struct {
 	results            []sampler.Result
 	accepted, observed int
 	err                error
+	// done reports that the results end with an EOS. Ends found when the
+	// results are emitted, such as stop strings, are not reflected.
+	done bool
 }
 
-func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
+// live reports whether the request continues after the round's results.
+func (o draftOutcome) live() bool { return o.err == nil && !o.done }
+
+// acceptDrafts verifies rounds that share one target forward. accepted, if
+// non-nil, runs once every drafter holds its accepted context and before the
+// target caches commit, so a caller can start the next proposals while the
+// host settles this round. Drafters may therefore write their own caches
+// while the target's still hold rejected rows (see model.DraftModel).
+func (r *Runner) acceptDrafts(rounds []draftRound, accepted func(outcomes []draftOutcome)) []draftOutcome {
 	outcomes := make([]draftOutcome, len(rounds))
 	if len(rounds) == 0 {
 		return outcomes
@@ -654,8 +805,6 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 	for i, v := range verified {
 		selectedOffsets[i] = int(offsets[i]) + 1 + v.keep
 	}
-	replay.Resolve(selectedOffsets)
-	resolved = true
 	for i, round := range rounds {
 		out, v := &outcomes[i], &verified[i]
 		if out.err != nil {
@@ -663,9 +812,7 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 		}
 		keep, commitIDs, nextID, done := v.keep, v.commitIDs, v.nextID, v.done
 		before := int(offsets[i])
-		commitSpeculation(round.s.spec.targets, keep, draftCount, before+1)
-		committed[i] = true
-		*round.position = before + 1 + keep
+		out.done = done || r.Tokenizer.IsEOS(nextID)
 		runIDs := append([]int32{round.current.Token.Int()}, commitIDs[:keep]...)
 		features := auxHiddenSeq.Slice(mlx.Slice(), mlx.Slice(0, len(runIDs)), mlx.Slice())
 		if len(rounds) > 1 {
@@ -680,6 +827,22 @@ func (r *Runner) acceptDrafts(rounds []draftRound) []draftOutcome {
 			out.results = append(out.results, sampler.Result{Token: mlx.FromValues([]int32{nextID}, 1)})
 		}
 		r.Sampler.Commit(round.s.spec.slotID, commitIDs)
+	}
+	if accepted != nil {
+		accepted(outcomes)
+	}
+	// Building the selected recurrent states is host work. After the next
+	// proposals are submitted, it runs while the GPU drafts.
+	replay.Resolve(selectedOffsets)
+	resolved = true
+	for i, round := range rounds {
+		if outcomes[i].err != nil {
+			continue
+		}
+		before := int(offsets[i])
+		commitSpeculation(round.s.spec.targets, verified[i].keep, draftCount, before+1)
+		committed[i] = true
+		*round.position = before + 1 + verified[i].keep
 	}
 	rollbackUncommitted()
 	if len(rounds) > 1 {

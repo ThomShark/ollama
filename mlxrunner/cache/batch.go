@@ -178,6 +178,12 @@ func (c *recurrentBatch) Put(b *batch.Batch, convStates, deltaStates []*mlx.Arra
 			panic("cache batch: recurrent state row count does not match caches")
 		}
 	}
+	if len(c.rows) == 1 {
+		// A single row (one request's cache wrapped by NewSpeculativeBatch)
+		// needs no row copies.
+		c.rows[0].(Recurrent).Put(b, convStates, deltaStates)
+		return
+	}
 	for i, row := range c.rows {
 		owner := row.(Recurrent)
 		wanted := append(owner.SnapshotSplits(n), n)

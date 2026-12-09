@@ -700,3 +700,53 @@ func TestSampleCandidatesPreservesSeededStream(t *testing.T) {
 		})
 	}
 }
+
+// TestRewindRandomUndoesOnlyItsOwnDraws checks that rewinding a slot's
+// seeded stream replays the dropped draws, and leaves a stream that drew
+// again, or a later request that reuses the slot ID, alone.
+func TestRewindRandomUndoesOnlyItsOwnDraws(t *testing.T) {
+	mlxtest.Run(t, func(t *mlxtest.T) {
+		s := New(128)
+		t.Cleanup(s.Free)
+		s.Add(0, Options{Temperature: 1, TopK: 4, Seed: 9, UseSeed: true}, nil)
+		logits := slotLogits([]float32{0, 0, 0, 0})
+		draw := func(n int) []int32 {
+			out := make([]int32, n)
+			for i := range out {
+				token := s.Sample([]int{0}, logits).Token
+				mlx.Eval(token)
+				out[i] = token.Int()
+			}
+			return out
+		}
+
+		from := s.RandomMark(0)
+		dropped := draw(8)
+		if !RewindRandom(from, s.RandomMark(0)) {
+			t.Fatal("rewind of the latest draws was skipped")
+		}
+		if got := draw(8); !slices.Equal(got, dropped) {
+			t.Fatalf("after rewind drew %v, want %v", got, dropped)
+		}
+
+		from = s.RandomMark(0)
+		draw(2)
+		to := s.RandomMark(0)
+		draw(1)
+		if RewindRandom(from, to) {
+			t.Fatal("rewound a stream that drew again")
+		}
+		if got := s.RandomMark(0).at; got != to.at+1 {
+			t.Fatalf("stream that drew again moved to %d, want %d", got, to.at+1)
+		}
+
+		// A request that reuses the slot ID keeps its own stream.
+		from, to = s.RandomMark(0), s.RandomMark(0)
+		s.Remove(0)
+		s.Add(0, Options{Temperature: 1, TopK: 4, Seed: 9, UseSeed: true}, nil)
+		draw(int(to.at))
+		if RewindRandom(from, s.RandomMark(0)) || RewindRandom(RandomMark{}, RandomMark{}) {
+			t.Fatal("rewound another request's stream")
+		}
+	})
+}

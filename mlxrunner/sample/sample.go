@@ -542,6 +542,31 @@ func (s *Sampler) Greedy(seqID int) bool {
 	return s.mustSlot("Greedy", seqID).opts.Temperature <= 0
 }
 
+// RandomMark is a position in one request's seeded random stream. It names
+// the request, not its slot ID, so it never matches a later request that
+// reuses the ID.
+type RandomMark struct {
+	slot *slotState
+	at   uint64
+}
+
+// RandomMark reports where seqID's seeded random stream stands.
+func (s *Sampler) RandomMark(seqID int) RandomMark {
+	slot := s.mustSlot("RandomMark", seqID)
+	return RandomMark{slot, slot.randomCounter}
+}
+
+// RewindRandom moves a stream back from mark to to mark from, undoing draws
+// whose results went unused. It reports false and changes nothing if the
+// stream has moved past to or the marks name different requests.
+func RewindRandom(from, to RandomMark) bool {
+	if to.slot == nil || from.slot != to.slot || to.slot.randomCounter != to.at {
+		return false
+	}
+	to.slot.randomCounter = from.at
+	return true
+}
+
 func (s *Sampler) mustSlot(caller string, seqID int) *slotState {
 	slot, ok := s.byID[seqID]
 	if !ok {

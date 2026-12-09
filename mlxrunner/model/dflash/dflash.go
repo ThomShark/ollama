@@ -626,15 +626,19 @@ func (m *Model) NewCaches() []cache.Cache {
 			if draftWindow > 0 {
 				window = min(window, draftWindow)
 			}
-			caches[i] = cache.NewRotatingKVCache(window)
+			caches[i] = cache.NewOrderedWindowKVCacheAppending(window, draftAppendRows)
 		} else if draftWindow > 0 {
-			caches[i] = cache.NewRotatingKVCache(draftWindow)
+			caches[i] = cache.NewOrderedWindowKVCacheAppending(draftWindow, draftAppendRows)
 		} else {
 			caches[i] = cache.NewKVCache()
 		}
 	}
 	return caches
 }
+
+// draftAppendRows covers a round's write: the accepted context rows and the
+// next block, each at most a block wide.
+const draftAppendRows = 32
 
 func (m *Model) Unembed(x *mlx.Array) *mlx.Array {
 	if m.LMHead != nil {
